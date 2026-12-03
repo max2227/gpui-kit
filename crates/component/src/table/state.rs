@@ -454,6 +454,7 @@ pub struct TableState<D: TableDelegate> {
 
     pub vertical_scroll_handle: UniformListScrollHandle,
     pub horizontal_scroll_handle: VirtualListScrollHandle,
+    pub clear_selection_on_escape: bool,
 
     selected_row: Option<usize>,
     selection_mode: SelectionMode,
@@ -509,6 +510,7 @@ where
             vertical_scroll_handle: UniformListScrollHandle::new(),
             selection_mode: SelectionMode::Row,
             selected_row: None,
+            clear_selection_on_escape: false,
             right_clicked_row: None,
             right_clicked_cell: None,
             selected_col: None,
@@ -1204,7 +1206,7 @@ where
     }
 
     pub(super) fn action_cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        if self.has_selection() {
+        if self.clear_selection_on_escape && self.has_selection() {
             self.clear_selection(cx);
             return;
         }
@@ -2802,7 +2804,8 @@ where
         let is_stripe_row = self.options.stripe && row_ix % 2 != 0;
         // `selected_row()` is `None` outside row mode, so a selected cell or
         // column never highlights its row.
-        let is_selected = self.selected_row() == Some(row_ix) && self.focus_handle.is_focused(window);
+        let is_selected =
+            self.selected_row() == Some(row_ix) && self.focus_handle.is_focused(window);
         let row_height = self.options.size.table_row_height();
 
         if row_ix < rows_count {
