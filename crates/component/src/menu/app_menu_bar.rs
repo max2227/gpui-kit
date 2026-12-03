@@ -282,6 +282,7 @@ impl Render for AppMenu {
                     .ghost()
                     .label(self.name.clone())
                     .open(is_open)
+                    .tab_stop(false)
                     .on_mouse_down(
                         MouseButton::Left,
                         window.listener_for(&cx.entity(), move |this, _, window, cx| {
