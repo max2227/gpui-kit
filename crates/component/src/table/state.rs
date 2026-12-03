@@ -2802,7 +2802,7 @@ where
         let is_stripe_row = self.options.stripe && row_ix % 2 != 0;
         // `selected_row()` is `None` outside row mode, so a selected cell or
         // column never highlights its row.
-        let is_selected = self.selected_row() == Some(row_ix);
+        let is_selected = self.selected_row() == Some(row_ix) && self.focus_handle.is_focused(window);
         let row_height = self.options.size.table_row_height();
 
         if row_ix < rows_count {
