@@ -635,7 +635,19 @@ where
 
     /// When we update columns or rows, we need to refresh the table.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+	    let saved_widths: Vec<Pixels> = self.col_groups.iter().map(|g| g.width).collect();
+
         self.prepare_col_groups(cx);
+		
+		// Восстанавливаем размеры для колонок с совпадающими индексами
+		for (ix, width) in saved_widths.into_iter().enumerate() {
+			if let Some(col_group) = self.col_groups.get_mut(ix) {
+				col_group.width = width;
+			}
+		}
+		
+		self.rebuild_col_origins();
+		cx.notify();
     }
 
     /// Scroll to the row at the given index.
