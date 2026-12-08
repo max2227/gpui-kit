@@ -635,19 +635,19 @@ where
 
     /// When we update columns or rows, we need to refresh the table.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-	    let saved_widths: Vec<Pixels> = self.col_groups.iter().map(|g| g.width).collect();
+        let saved_widths: Vec<Pixels> = self.col_groups.iter().map(|g| g.width).collect();
 
         self.prepare_col_groups(cx);
-		
-		// Восстанавливаем размеры для колонок с совпадающими индексами
-		for (ix, width) in saved_widths.into_iter().enumerate() {
-			if let Some(col_group) = self.col_groups.get_mut(ix) {
-				col_group.width = width;
-			}
-		}
-		
-		self.rebuild_col_origins();
-		cx.notify();
+
+        // Восстанавливаем размеры для колонок с совпадающими индексами
+        for (ix, width) in saved_widths.into_iter().enumerate() {
+            if let Some(col_group) = self.col_groups.get_mut(ix) {
+                col_group.width = width;
+            }
+        }
+
+        self.rebuild_col_origins();
+        cx.notify();
     }
 
     /// Scroll to the row at the given index.
@@ -2816,8 +2816,7 @@ where
         let is_stripe_row = self.options.stripe && row_ix % 2 != 0;
         // `selected_row()` is `None` outside row mode, so a selected cell or
         // column never highlights its row.
-        let is_selected =
-            self.selected_row() == Some(row_ix) && self.focus_handle.is_focused(window);
+        let is_selected = self.selected_row() == Some(row_ix); // && self.focus_handle.is_focused(window);
         let row_height = self.options.size.table_row_height();
 
         if row_ix < rows_count {
