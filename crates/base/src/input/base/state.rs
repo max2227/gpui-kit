@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 use sum_tree::Bias;
 use unicode_segmentation::*;
 
@@ -35,6 +36,7 @@ use super::{
     kind::InputModeKind,
     mask_pattern::normalize_number_input,
     mode::LayoutMode,
+    selection::SelectionUnit,
     undo_manager::{EditIntent, UndoManager},
 };
 use crate::ScrollbarPlacement;
@@ -172,11 +174,15 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, Some(CONTEXT)),
         KeyBinding::new("shift-backspace", Backspace, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-h", Backspace, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-backspace", Backspace, Some(CONTEXT)),
         KeyBinding::new("delete", Delete, Some(CONTEXT)),
         KeyBinding::new("shift-delete", Delete, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteToBeginningOfLine, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-k", DeleteToEndOfLine, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-delete", DeleteToEndOfLine, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
@@ -218,7 +224,11 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("escape", Escape, Some(CONTEXT)),
         KeyBinding::new("up", MoveUp, Some(CONTEXT)),
         KeyBinding::new("down", MoveDown, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-b", MoveLeft, Some(CONTEXT)),
         KeyBinding::new("left", MoveLeft, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-f", MoveRight, Some(CONTEXT)),
         KeyBinding::new("right", MoveRight, Some(CONTEXT)),
         KeyBinding::new("pageup", MovePageUp, Some(CONTEXT)),
         KeyBinding::new("pagedown", MovePageDown, Some(CONTEXT)),
@@ -483,6 +493,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) replaceable: bool,
     pub(super) soft_wrap: bool,
     pub(super) wrapping_indent: WrappingIndent,
+    /// When false, Tab inserts a literal tab instead of indenting.
+    pub(super) indent_with_tab: bool,
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
@@ -491,8 +503,8 @@ pub struct InputBaseState<M: InputModeKind> {
     ///
     /// Always contains at least one selection where index 0 is the active cursor.
     pub(super) selections: Selections,
-    /// Range for save the selected word, use to keep word range when drag move.
-    pub(super) selected_word_range: Option<CursorSelection>,
+    /// The word or line a double or triple click selected, while a drag from it lasts.
+    pub(super) selected_unit: Option<SelectionUnit>,
     /// The marked range is the temporary insert text on IME typing.
     pub(super) ime_marked_range: Option<CursorSelection>,
     /// Text before an unannounced IME composition, until the next change.
@@ -550,6 +562,11 @@ pub struct InputBaseState<M: InputModeKind> {
     scroll_bounce: bool,
     /// The text's stretch past an end, while it lasts.
     pub(super) overscroll: Overscroll,
+    /// The wheel gesture the text keeps while it bounces.
+    wheel_hold: crate::scroll_bounce::WheelHold,
+    /// Whether the text took the current wheel event, decided in the
+    /// capture phase where the scroll areas around it are known.
+    pub(super) wheel_taken: Option<bool>,
     /// The deferred scroll offset to apply on next layout.
     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
     /// Authoritative `f64` vertical scroll offset (`<= 0.0`) to preserve precision past `2^24` px.
@@ -808,6 +825,17 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.last_bounds
     }
 
+    /// The width the gutter reserved for line numbers in the last layout.
+    ///
+    /// Zero when line numbers are off or before the first frame is laid out.
+    /// Overlays that align to the text (page guides, column rulers) can add it
+    /// to `text_bounds().origin.x` instead of guessing the gutter.
+    pub fn line_number_width(&self) -> Pixels {
+        self.last_layout
+            .as_ref()
+            .map_or(px(0.), |layout| layout.line_number_width)
+    }
+
     /// The cached display map for querying wrapped rows and display positions.
     ///
     /// Reading this does not prepare text or force layout. Before the first
@@ -1035,6 +1063,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             replaceable: true,
             soft_wrap: true,
             wrapping_indent: WrappingIndent::default(),
+            indent_with_tab: true,
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
             blink_cursor,
@@ -1052,7 +1081,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             token_layout_cache: None,
             pressed_token: None,
             selections: Selections::default(),
-            selected_word_range: None,
+            selected_unit: None,
             ime_marked_range: None,
             ime_original_text: None,
             input_bounds: Bounds::default(),
@@ -1088,6 +1117,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_handle: ScrollHandle::new(),
             scroll_bounce: crate::ScrollBounce::enabled_by_default(),
             overscroll: Overscroll::default(),
+            wheel_hold: Default::default(),
+            wheel_taken: None,
             scroll_size: gpui::size(px(0.), px(0.)),
             scroll_y_f64: 0.0,
             deferred_scroll_y_f64: None,
@@ -1147,6 +1178,15 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[doc(hidden)]
     pub fn replaceable(mut self, allow: bool) -> Self {
         self.replaceable = allow;
+        self
+    }
+
+    /// Set the maximum pause between compatible edits that can share an undo step.
+    ///
+    /// By default, compatible edits coalesce regardless of elapsed time. Explicit
+    /// boundaries and atomic edits still start separate undo steps.
+    pub fn undo_group_interval(mut self, interval: Duration) -> Self {
+        self.undo_manager.set_group_interval(interval);
         self
     }
 
@@ -3031,7 +3071,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.active_selection_mut().reversed = false;
         }
         self.selecting = false;
-        self.selected_word_range = None;
+        self.selected_unit = None;
         self.column_select_start = None;
         self.auto_scroll.stop();
     }
@@ -3111,6 +3151,21 @@ impl<M: InputModeKind> InputBaseState<M> {
             .map(|layout| layout.line_height)
             .unwrap_or(window.line_height());
         let delta = event.delta.pixel_delta(line_height);
+        let now = cx.background_executor().now();
+
+        // An event the text declines scrolls the areas around it instead.
+        self.wheel_hold.begin(event);
+        let takes = match self.wheel_taken.take() {
+            Some(takes) => takes,
+            None => self.takes_scroll(event, delta, false, now, cx),
+        };
+        if !takes {
+            if self.diagnostic_popover.take().is_some() {
+                cx.notify();
+            }
+            self.edit_menu_on_scroll(event.touch_phase, cx);
+            return;
+        }
 
         let old_offset = self.scroll_handle.offset();
         let old_y_f64 = self.effective_scroll_y_f64();
@@ -3122,11 +3177,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 cx.notify();
             }
         }
-        let bounces = self.scroll_bounce
-            && precise
-            && !cx.reduce_motion()
-            && delta.y.abs() >= delta.x.abs()
-            && self.overflows_vertically();
+        let bounces = self.bounces(event, delta, cx);
         if bounces {
             let mut overscroll = std::mem::take(&mut self.overscroll);
             let stretched = overscroll.packet(
@@ -3174,15 +3225,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             );
         }
 
-        // Text that has room to scroll keeps a scroll over it even where the
-        // text ends, so reaching the end does not scroll the region around the
-        // input; text that fits leaves the scroll to that region.
-        if self.scroll_handle.offset() != old_offset
-            || (self.scroll_y_f64 - old_y_f64).abs() > f64::EPSILON
-            || self.overflows_along(delta)
-        {
-            cx.stop_propagation();
-        }
+        self.wheel_hold
+            .hold(bounces, delta != Point::default(), now);
+        cx.stop_propagation();
 
         if self.diagnostic_popover.take().is_some() {
             cx.notify();
@@ -3192,28 +3237,64 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.edit_menu_on_scroll(event.touch_phase, cx);
     }
 
+    /// Whether the text stretches past its ends for a wheel event moving by
+    /// `delta`.
+    fn bounces(&self, event: &ScrollEvent, delta: Point<Pixels>, cx: &App) -> bool {
+        self.scroll_bounce
+            && matches!(event.delta, gpui::ScrollDelta::Pixels(_))
+            && !cx.reduce_motion()
+            && delta.y.abs() >= delta.x.abs()
+            && self.overflows_vertically()
+    }
+
     /// Whether the text takes a wheel event moving by `delta` from the
-    /// scroll areas around it: it has room to scroll along the axis the
-    /// event mostly moves on. Unlike [`Self::overflows_along`], an event that
-    /// moves on neither axis, such as a gesture's start or end, goes to text
-    /// that can scroll vertically.
-    pub(super) fn takes_scroll(&self, delta: Point<Pixels>) -> bool {
+    /// scroll areas around it: it has room to move that way along the axis
+    /// the event mostly moves on. At its end the wheel goes on to a scroll
+    /// area around it, as nested scroll areas do on the web and on macOS.
+    /// Text that bounces keeps its stretched end and the rest of a gesture it
+    /// has taken, so that the gesture bounces rather than spills over, and
+    /// stretches an end when no area around it takes the wheel.
+    pub(super) fn takes_scroll(
+        &self,
+        event: &ScrollEvent,
+        delta: Point<Pixels>,
+        claimed_around: bool,
+        now: crate::overscroll::Instant,
+        cx: &App,
+    ) -> bool {
+        if self.overscroll.offset() != 0. || self.wheel_hold.holds(event, now) {
+            return true;
+        }
         if delta.y.abs() >= delta.x.abs() {
-            self.overflows_vertically()
+            // A packet that moves on neither axis, such as a gesture's start
+            // or end, goes to text that can scroll, which tracks the gesture.
+            if !self.overflows_vertically() {
+                return false;
+            }
+            if delta.y == px(0.) {
+                return true;
+            }
+            let y = self.effective_scroll_y_f64();
+            let next = super::element::clamp_vertical_scroll_offset_f64(
+                y + f64::from(f32::from(delta.y)),
+                self.content_height_f64(),
+                f64::from(f32::from(self.input_bounds.size.height)),
+            );
+            (next - y).abs() > f64::EPSILON || (!claimed_around && self.bounces(event, delta, cx))
         } else {
-            self.scroll_size.width > self.input_bounds.size.width
+            let x = self.scroll_handle.offset().x;
+            super::element::clamp_horizontal_scroll_offset(
+                x + delta.x,
+                self.scroll_size.width,
+                self.input_bounds.size.width,
+                self.text_align,
+            ) != x
         }
     }
 
-    /// Whether the text has room to scroll along the axis `delta` mostly
-    /// moves on. A trackpad swipe drifts a little off its axis, so the drift
-    /// alone does not claim the scroll.
-    fn overflows_along(&self, delta: Point<Pixels>) -> bool {
-        if delta.y.abs() >= delta.x.abs() {
-            delta.y != px(0.) && self.overflows_vertically()
-        } else {
-            self.scroll_size.width > self.input_bounds.size.width
-        }
+    /// Let go of a held wheel gesture when `event` starts a new one.
+    pub(super) fn begin_scroll(&mut self, event: &ScrollEvent) {
+        self.wheel_hold.begin(event);
     }
 
     /// Whether multi-line text is taller than the input.
@@ -3965,7 +4046,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let (anchor, head) = if reversed { (end, start) } else { (start, end) };
         self.move_to(anchor, None, cx);
         self.active_selection_mut().reversed = false;
-        self.selected_word_range = None;
+        self.selected_unit = None;
         self.select_to(head, cx);
     }
 
@@ -3994,7 +4075,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         self.undo_manager.break_transaction_coalescing();
-        self.selected_word_range = None;
+        self.selected_unit = None;
         self.pause_blink_cursor(cx);
         M::hide_context_menu(self, cx);
         M::clear_inline_completion(self, cx);
@@ -4029,7 +4110,13 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// end of that row rather than at the start of the next one. Callers that place or extend a
     /// selection must pass it on, or clicking past the last glyph of a wrapped row leaves a
     /// caret one row below the pointer.
-    pub(crate) fn index_for_mouse_position(&self, position: Point<Pixels>) -> (usize, bool) {
+    /// Map a window-space point to a byte offset and whether it fell inside the
+    /// text (rather than past the last glyph of the row).
+    ///
+    /// Applications use this to resolve their own pointer gestures — opening a
+    /// detected link, hit-testing an overlay — without reimplementing the
+    /// editor's text metrics.
+    pub fn index_for_mouse_position(&self, position: Point<Pixels>) -> (usize, bool) {
         let (offset, line_end_affinity, _) = self.resolve_mouse_position(position);
         (offset, line_end_affinity)
     }
@@ -4214,8 +4301,9 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.cursor_line_end_affinity = line_end_affinity;
         let offset = self.cursor_boundary(offset, Bias::Left);
-        let word_range = self.selected_word_range;
-        Self::extend_selection(self.active_selection_mut(), offset, word_range);
+        let offset = self.snap_to_selected_unit(offset);
+        let unit_range = self.selected_unit.map(|selected| selected.range);
+        Self::extend_selection(self.active_selection_mut(), offset, unit_range);
         let range = self.normalize_token_range(self.selected_range());
         self.set_selection(range.start, range.end);
 
@@ -5299,12 +5387,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             }
 
             if !self.replaying_history && !self.mask_pattern.is_none() {
-                let mask_text = self.mask_pattern.mask(&pending_text);
+                let (mask_text, masked_offset) = self
+                    .mask_pattern
+                    .mask_with_cursor(&pending_text, new_offset);
                 mask_changed = mask_text.as_str() != pending_text;
                 self.text = Rope::from(mask_text.as_str());
-                let new_text_len =
-                    (new_text.len() + mask_text.len()).saturating_sub(pending_text.len());
-                new_offset = (range.start + new_text_len).min(mask_text.len());
+                new_offset = masked_offset;
             }
         }
 
@@ -7192,21 +7280,24 @@ mod tests {
             make: impl FnOnce(&mut Window, &mut Context<InputBaseState<M>>) -> InputBaseState<M>
             + 'static,
         ) -> Self {
-            let mut input: Option<Entity<InputBaseState<M>>> = None;
-
+            let input_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
             let window = cx.update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    // Set up the theme first
-                    cx.set_global(Theme::default());
-                    // Initialize input keybindings
-                    super::super::init(cx);
+                cx.open_window(Default::default(), {
+                    let input_slot = input_slot.clone();
+                    move |window, cx| {
+                        // Set up the theme first
+                        cx.set_global(Theme::default());
+                        // Initialize input keybindings
+                        super::super::init(cx);
 
-                    input = Some(cx.new(|cx| make(window, cx)));
+                        *input_slot.borrow_mut() = Some(cx.new(|cx| make(window, cx)));
 
-                    cx.new(|_| TestRoot(input.clone().unwrap()))
+                        cx.new(|_| TestRoot(input_slot.borrow().clone().unwrap()))
+                    }
                 })
-                .unwrap()
             });
+            let window = cx.foreground_executor().block_test(window).unwrap();
+            let input = input_slot.take();
 
             Self {
                 input: input.unwrap(),
@@ -8470,21 +8561,27 @@ mod tests {
         searchable: bool,
     ) -> (Entity<InputBaseState<EditorMode>>, Rc<Cell<usize>>) {
         let search_requests = Rc::new(Cell::new(0));
-        let mut editor = None;
+        let editor_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.set_global(Theme::default());
-                super::super::init(cx);
-                let state =
-                    cx.new(|cx| crate::input::EditorState::new(window, cx).searchable(searchable));
-                editor = Some(state.clone());
-                cx.new(|_| SearchHost {
-                    editor: state,
-                    search_requests: search_requests.clone(),
-                })
+            cx.open_window(Default::default(), {
+                let editor_slot = editor_slot.clone();
+                let search_requests = search_requests.clone();
+                move |window, cx| {
+                    cx.set_global(Theme::default());
+                    super::super::init(cx);
+                    let state = cx.new(|cx| {
+                        crate::input::EditorState::new(window, cx).searchable(searchable)
+                    });
+                    *editor_slot.borrow_mut() = Some(state.clone());
+                    cx.new(|_| SearchHost {
+                        editor: state,
+                        search_requests: search_requests.clone(),
+                    })
+                }
             })
-            .unwrap()
         });
+        let window = cx.foreground_executor().block_test(window).unwrap();
+        let editor = editor_slot.take();
         let editor = editor.unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {
@@ -8769,6 +8866,90 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_number_input_cursor_counts_digits_across_separators(cx: &mut TestAppContext) {
+        // Separator, value, UTF-16 selection, replacement, masked value, cursor.
+        let cases = [
+            (
+                '\u{2019}',
+                "1\u{2019}234\u{2019}567",
+                2..3,
+                "",
+                "134\u{2019}567",
+                1,
+            ),
+            (
+                '\u{2019}',
+                "1\u{2019}234\u{2019}567",
+                2..4,
+                "9",
+                "194\u{2019}567",
+                2,
+            ),
+            (
+                '\u{2019}',
+                "1\u{2019}234\u{2019}567",
+                3..4,
+                "",
+                "124\u{2019}567",
+                2,
+            ),
+            ('\u{a0}', "1\u{a0}234\u{a0}567", 2..4, "", "14\u{a0}567", 1),
+            (
+                '\u{a0}',
+                "1\u{a0}234\u{a0}567",
+                3..5,
+                "9",
+                "129\u{a0}567",
+                3,
+            ),
+            (',', "1,234,567", 2..3, "", "134,567", 1),
+            (',', "234", 0..0, "9", "9,234", 1),
+        ];
+        for (separator, value, selection, replacement, masked, cursor) in cases {
+            let input_view = InputView::build(cx, move |state| {
+                state.mask_pattern(MaskPattern::number(Some(separator)))
+            });
+            input_view
+                .window_handle
+                .update(cx, |_, window, cx| {
+                    input_view.input.update(cx, |state, cx| {
+                        state.set_value(value, window, cx);
+                        state.set_selected_text_range(selection.clone(), window, cx);
+                        state.replace_text_in_range(None, replacement, window, cx);
+                        assert_eq!(state.value(), masked, "{value:?} {selection:?}");
+                        assert_eq!(
+                            state.selected_range(),
+                            cursor..cursor,
+                            "{value:?} {selection:?}"
+                        );
+                    });
+                })
+                .unwrap();
+        }
+
+        // Backspace over a separator the mask puts back moves past it,
+        // instead of deleting it again on every press.
+        let input_view = InputView::build(cx, |state| {
+            state.mask_pattern(MaskPattern::number(Some(',')))
+        });
+        input_view
+            .window_handle
+            .update(cx, |_, window, cx| {
+                input_view.input.update(cx, |state, cx| {
+                    state.set_value("1,234", window, cx);
+                    state.set_selected_range(2..2, cx);
+                    state.backspace(&Backspace, window, cx);
+                    assert_eq!(state.value(), "1,234");
+                    assert_eq!(state.selected_range(), 1..1);
+                    state.backspace(&Backspace, window, cx);
+                    assert_eq!(state.value(), "234");
+                    assert_eq!(state.selected_range(), 0..0);
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn test_number_input_undo_with_mask(cx: &mut TestAppContext) {
         let input_view = InputView::build(cx, |state| {
             state.mask_pattern(MaskPattern::Number {
@@ -8815,6 +8996,26 @@ mod tests {
                 state.replace_text_in_range(None, "b", window, cx);
                 assert_eq!(state.value(), "ab");
 
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_undo_manager_group_interval_splits_typing(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.undo_group_interval(Duration::ZERO));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "a", window, cx);
+                state.replace_text_in_range(None, "b", window, cx);
+                assert_eq!(state.value(), "ab");
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "a");
                 state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "");
             });
@@ -9297,6 +9498,90 @@ mod tests {
                 state.set_value("aaa bbb ccc", window, cx);
                 state.select_word(9, window, cx);
                 assert_eq!(state.selected_range(), 8..11);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_dragging_after_triple_click_keeps_the_clicked_line(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("aaa\nbbb\nccc", window, cx);
+                state.select_line(5, window, cx);
+                assert_eq!(state.selected_range(), 4..7);
+
+                // Dragging up reaches the line above and still covers the clicked line.
+                state.select_to(0, cx);
+                assert_eq!(state.selected_range(), 0..7);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_dragging_after_double_click_extends_by_words(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("one two three\nfour five", window, cx);
+                state.select_word(5, window, cx);
+                assert_eq!(state.selected_range(), 4..7);
+
+                // Into a word takes all of it.
+                state.select_to(10, cx);
+                assert_eq!(state.selected_range(), 4..13);
+                // At the start of a word, only the space before it.
+                state.select_to(8, cx);
+                assert_eq!(state.selected_range(), 4..8);
+                // Back inside the clicked word, it stays selected.
+                state.select_to(5, cx);
+                assert_eq!(state.selected_range(), 4..7);
+                state.select_to(1, cx);
+                assert_eq!(state.selected_range(), 0..7);
+                state.select_to(16, cx);
+                assert_eq!(state.selected_range(), 4..18);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_dragging_after_triple_click_extends_by_lines(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("aaa\nbbb\nccc", window, cx);
+                state.select_line(5, window, cx);
+                assert_eq!(state.selected_range(), 4..7);
+
+                state.select_to(9, cx);
+                assert_eq!(state.selected_range(), 4..11);
+                state.select_to(1, cx);
+                assert_eq!(state.selected_range(), 0..7);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_dragging_after_a_single_click_extends_by_characters(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("one two three", window, cx);
+                state.set_selected_range(5..5, cx);
+                state.select_to(10, cx);
+                assert_eq!(state.selected_range(), 5..10);
             });
         });
     }
@@ -11652,6 +11937,116 @@ mod tests {
         assert_cursors(&mut cx, &view.input, "ax|b\nax|b\nax|b");
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn test_control_editing_keys_dispatch(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "a|bc\nde");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.simulate_keystrokes("ctrl-f");
+        assert_cursors(&mut cx, &view.input, "ab|c\nde");
+        cx.simulate_keystrokes("ctrl-b");
+        assert_cursors(&mut cx, &view.input, "a|bc\nde");
+        cx.simulate_keystrokes("ctrl-h");
+        assert_cursors(&mut cx, &view.input, "|bc\nde");
+        cx.simulate_keystrokes("ctrl-f ctrl-k");
+        assert_cursors(&mut cx, &view.input, "b|\nde");
+        cx.simulate_keystrokes("ctrl-k");
+        assert_cursors(&mut cx, &view.input, "b|de");
+
+        view.input
+            .update(&mut cx, |state, cx| state.set_selected_range(0..2, cx));
+        cx.simulate_keystrokes("ctrl-k");
+        assert_cursors(&mut cx, &view.input, "|e");
+    }
+
+    /// `on_mac` where Up and Down go on to the document edges, `elsewhere` where the caret stays put.
+    fn past_the_edge(on_mac: usize, elsewhere: usize) -> usize {
+        if super::super::movement::PLAIN_MOVE_REACHES_EDGE {
+            on_mac
+        } else {
+            elsewhere
+        }
+    }
+
+    #[gpui::test]
+    fn test_up_and_down_past_the_first_and_last_row(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_value("ab\nab\nab", window, cx);
+                state.set_selected_range(4..4, cx);
+                state.focus(window, cx);
+            });
+        });
+        let cursor =
+            |cx: &mut VisualTestContext| view.input.read_with(cx, |state, _| state.cursor());
+
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&mut cx), 1);
+        cx.simulate_keystrokes("up up");
+        assert_eq!(cursor(&mut cx), past_the_edge(0, 1));
+        // Like Shift-Up and Shift-Down, the move keeps its column through the edge.
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&mut cx), 4);
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&mut cx), 7);
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&mut cx), past_the_edge(8, 7));
+    }
+
+    #[gpui::test]
+    fn test_up_and_down_past_the_first_and_last_wrapped_row(cx: &mut TestAppContext) {
+        struct Panel(Entity<crate::input::TextareaState>);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(crate::input::Textarea::new(&self.0))
+            }
+        }
+        cx.update(crate::init);
+        let text = "abcdef ".repeat(30);
+        let mut input = None;
+        let window = cx.open_window(size(px(120.), px(400.)), |window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = crate::input::TextareaState::new(window, cx);
+                state.set_value(text.clone(), window, cx);
+                state
+            });
+            input = Some(state.clone());
+            Panel(state)
+        });
+        let input = input.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        cx.run_until_parked();
+        let (second_row, last_row) = input.read_with(&cx, |state, _| {
+            let rows = &state.display_map.line(0).unwrap().wrapped_lines;
+            assert!(rows.len() > 2);
+            (rows[1].start, rows[rows.len() - 1].start)
+        });
+        let cursor = |cx: &mut VisualTestContext| input.read_with(cx, |state, _| state.cursor());
+        let place = |cx: &mut VisualTestContext, offset: usize| {
+            input.update(cx, |state, cx| state.set_selected_range(offset..offset, cx));
+        };
+
+        // A row of the same line above or below is not an edge.
+        place(&mut cx, second_row + 2);
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&mut cx), 2);
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&mut cx), past_the_edge(0, 2));
+
+        place(&mut cx, last_row + 2);
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&mut cx), past_the_edge(text.len(), last_row + 2));
+    }
+
     #[gpui::test]
     fn test_multi_cursor_platform_word_selection_dispatch(cx: &mut TestAppContext) {
         let view = InputView::<EditorMode>::new(cx);
@@ -13493,6 +13888,22 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_tab_inserts_literal_when_indent_with_tab_is_off(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "|abc");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_indent_with_tab(false, cx);
+                state.indent_inline(&IndentInline, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "\t|abc");
+    }
+
+    #[gpui::test]
     fn test_multi_cursor_indent_then_outdent_roundtrips(cx: &mut TestAppContext) {
         let view = multi_line(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
@@ -14350,6 +14761,23 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
             self.display_map.on_layout_changed(None, cx);
         }
         cx.notify();
+    }
+
+    /// Whether the Tab key inserts a literal tab instead of indenting.
+    ///
+    /// CotEditor exposes this as *Indent with Tab key*; when off, Tab is a plain
+    /// character and Shift-Tab still outdents. Defaults to `true`.
+    pub fn indent_with_tab(mut self, indent_with_tab: bool) -> Self {
+        self.indent_with_tab = indent_with_tab;
+        self
+    }
+
+    /// See [`Self::indent_with_tab`].
+    pub fn set_indent_with_tab(&mut self, indent_with_tab: bool, cx: &mut Context<Self>) {
+        if self.indent_with_tab != indent_with_tab {
+            self.indent_with_tab = indent_with_tab;
+            cx.notify();
+        }
     }
 
     /// Set how soft-wrapped continuation lines are indented, default is [`WrappingIndent::Same`]

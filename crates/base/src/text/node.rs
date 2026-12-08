@@ -23,6 +23,7 @@ use crate::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
         MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent, TaskToggleHandlerFn,
         document::{NodeRenderOptions, PrevBlock, flow_position},
+        hit_test::PaintedImage,
         inline::{
             Inline, InlineHighlight, InlineState, code_insets, combine_highlights, fade_highlights,
             foreground_highlights, point_in_text_selection, text_runs, text_size_ranges,
@@ -58,6 +59,8 @@ pub enum BlockNode {
         /// The `align` of an HTML block (`<p align="center">`), which lines
         /// up the text inside it. `None` keeps the surrounding alignment.
         align: Option<TextAlign>,
+        /// Whether its children are indented, as an HTML `<dd>` is.
+        indent: bool,
         span: Option<Span>,
     },
     Paragraph(Paragraph),
@@ -162,6 +165,12 @@ impl BlockState {
     fn clear_selection(&self) {
         self.set_selection(None);
     }
+
+    /// The address of the selection this state shares with its clones, which
+    /// tells the block that painted a projection.
+    pub(super) fn key(&self) -> usize {
+        Arc::as_ptr(&self.selection) as *const () as usize
+    }
 }
 
 impl PartialEq for BlockState {
@@ -177,6 +186,15 @@ pub(super) struct CustomBlockSelectionProjection {
 }
 
 impl CustomBlockSelectionProjection {
+    /// The block's [`BlockState::key`].
+    pub(super) fn key(&self) -> usize {
+        self.state.key()
+    }
+
+    pub(super) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+
     pub(super) fn project(&self, start: Point<Pixels>, end: Point<Pixels>) {
         self.state
             .set_selection(custom_block_selection(self.bounds, start, end));
@@ -356,7 +374,9 @@ impl Element for CustomBlockElement {
         });
         self.state.set_selection(selection);
         if let Some(view) = &view {
-            if view.read(cx).is_selectable() {
+            // A view that is not selectable records its blocks only for hit
+            // testing.
+            if view.read(cx).is_selectable() || view.read(cx).selection_adapter.records_hit_test() {
                 view.read(cx).selection_adapter.register_copy_projection(
                     super::selection_adapter::CopyProjection::CustomBlock(
                         CustomBlockSelectionProjection {
@@ -464,6 +484,7 @@ impl BlockNode {
             Self::Root {
                 mut children,
                 align: None,
+                indent: false,
                 ..
             } if children.len() == 1 => children.remove(0).compact(),
             _ => self,
@@ -824,6 +845,13 @@ pub struct LinkMark {
     pub title: Option<SharedString>,
 }
 
+/// Baseline adjustment for spans marked `<sup>` or `<sub>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextScript {
+    Super,
+    Sub,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TextMark {
     pub bold: bool,
@@ -836,6 +864,7 @@ pub struct TextMark {
     /// `None` means the text is not highlighted.
     pub highlight: Option<Hsla>,
     pub link: Option<LinkMark>,
+    pub script: Option<TextScript>,
 }
 
 impl TextMark {
@@ -875,6 +904,16 @@ impl TextMark {
         self
     }
 
+    pub fn superscript(mut self) -> Self {
+        self.script = Some(TextScript::Super);
+        self
+    }
+
+    pub fn subscript(mut self) -> Self {
+        self.script = Some(TextScript::Sub);
+        self
+    }
+
     pub fn merge(&mut self, other: TextMark) {
         self.bold |= other.bold;
         self.italic |= other.italic;
@@ -887,6 +926,9 @@ impl TextMark {
         if let Some(link) = other.link {
             self.link = Some(link);
         }
+        if self.script.is_none() {
+            self.script = other.script;
+        }
     }
 }
 
@@ -895,6 +937,38 @@ impl TextMark {
 pub struct Span {
     pub start: usize,
     pub end: usize,
+}
+
+/// The vertical position of an inline image in its line, named after the CSS
+/// `vertical-align` keywords.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum VerticalAlign {
+    /// The image bottom sits on the text baseline, as in browsers.
+    #[default]
+    Baseline,
+    /// The image is centered on the text line.
+    Middle,
+    /// The image top lines up with the top of the text.
+    TextTop,
+    /// The image top lines up with the top of the line.
+    Top,
+    /// The image bottom lines up with the bottom of the line.
+    Bottom,
+}
+
+impl VerticalAlign {
+    /// Parses the legacy HTML `<img align>` attribute, mapped as the HTML
+    /// standard's rendering section does. Horizontal values return `None`.
+    pub fn from_html_align(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "baseline" | "bottom" => Some(Self::Baseline),
+            "middle" | "absmiddle" | "center" | "abscenter" => Some(Self::Middle),
+            "texttop" => Some(Self::TextTop),
+            "top" => Some(Self::Top),
+            "absbottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
 }
 
 #[allow(unused)]
@@ -906,6 +980,8 @@ pub struct ImageNode {
     pub alt: Option<SharedString>,
     pub width: Option<DefiniteLength>,
     pub height: Option<DefiniteLength>,
+    /// How the image sits against the text line, like CSS `vertical-align`.
+    pub vertical_align: VerticalAlign,
     pub(crate) span: Option<Span>,
     /// The image a `data:` URL carries, decoded on first render and kept for
     /// the node's lifetime so it is not decoded again every frame.
@@ -944,6 +1020,7 @@ impl std::fmt::Debug for ImageNode {
             .field("alt", &self.alt)
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("vertical_align", &self.vertical_align)
             .field("span", &self.span)
             .finish()
     }
@@ -957,6 +1034,7 @@ impl PartialEq for ImageNode {
             && self.alt == other.alt
             && self.width == other.width
             && self.height == other.height
+            && self.vertical_align == other.vertical_align
             && self.span == other.span
     }
 }
@@ -1120,6 +1198,12 @@ pub(crate) fn wrap_with_mark(text: &str, mark: &TextMark) -> String {
         // parsers, so fall back to the inline HTML `<u>` parses from.
         out = format!("<u>{}</u>", out);
     }
+    if let Some(script) = mark.script {
+        out = match script {
+            TextScript::Super => format!("<sup>{}</sup>", out),
+            TextScript::Sub => format!("<sub>{}</sub>", out),
+        };
+    }
     if mark.highlight.is_some() {
         out = format!("=={}==", out);
     }
@@ -1169,6 +1253,12 @@ impl MarkdownSource {
         }
         if mark.underline {
             layers.push(TextMark::default().underline());
+        }
+        if let Some(script) = mark.script {
+            layers.push(TextMark {
+                script: Some(script),
+                ..Default::default()
+            });
         }
         if mark.strikethrough {
             layers.push(TextMark::default().strikethrough());
@@ -1599,6 +1689,12 @@ impl InlineNode {
 
     fn selected_source_range(&self, selection: Range<usize>) -> Option<Range<usize>> {
         source_range_for_segments(&self.source_segments, selection)
+    }
+
+    /// The address of the selection a custom inline node's object shares
+    /// with this node, which tells the node that painted a projection.
+    pub(super) fn custom_selection_key(&self) -> usize {
+        Arc::as_ptr(&self.custom_selection) as *const () as usize
     }
 }
 
@@ -2613,6 +2709,11 @@ impl CodeBlock {
         self
     }
 
+    /// The address of the state the code's text is painted from.
+    pub(super) fn state_key(&self) -> usize {
+        super::inline::state_key(&self.state)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_selection(&self, selection: Range<usize>) {
         if let Ok(mut state) = self.state.lock() {
@@ -2846,6 +2947,8 @@ pub(crate) struct NodeContext {
     /// Used for incremental updates.
     pub(crate) offset: usize,
     pub(crate) link_refs: HashMap<SharedString, LinkMark>,
+    /// The footnotes of the Markdown document being parsed; empty otherwise.
+    pub(crate) footnotes: super::format::markdown::Footnotes,
     pub(crate) style: Arc<TextViewStyle>,
     pub(crate) code_block_actions: Option<Arc<CodeBlockActionsFn>>,
     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
@@ -2868,6 +2971,9 @@ pub(crate) struct NodeContext {
     /// The font size the text view inherits this frame, or zero when not
     /// resolved; read it through `body_font_size`.
     pub(crate) body_font_size: Pixels,
+    /// Whether the view records what it paints for hit testing, which an
+    /// image outside an inline flow needs an element of its own for.
+    pub(crate) hit_testable: bool,
 }
 
 impl NodeContext {
@@ -2968,7 +3074,7 @@ fn mark_text_color(highlight: Hsla, background: Hsla) -> Hsla {
 
 /// The highlight a text mark renders with. The link decoration is applied by
 /// the caller, which also has to record the link range.
-fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHighlight {
+pub(crate) fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHighlight {
     let mut highlight = HighlightStyle::default();
     if mark.bold {
         highlight.font_weight = Some(FontWeight::BOLD);
@@ -3019,11 +3125,23 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
             highlight.color = Some(mark_text_color(color, cx.theme().tokens.colors.background));
         }
     }
+    let font_size_scale = match (mark.code, mark.script) {
+        (true, Some(_)) => Some(0.875 * 0.75),
+        (true, None) => Some(0.875),
+        (false, Some(_)) => Some(0.75),
+        (false, None) => None,
+    };
+    let baseline_shift_em = match mark.script {
+        Some(TextScript::Super) => Some(0.5),
+        Some(TextScript::Sub) => Some(-0.25),
+        None => None,
+    };
     InlineHighlight {
         style: highlight,
         font_family,
-        font_size_scale: mark.code.then_some(0.875),
+        font_size_scale,
         code_style: mark.code.then(|| node_cx.style.inline_code_style().clone()),
+        baseline_shift_em,
     }
 }
 
@@ -3164,18 +3282,23 @@ impl Paragraph {
                 let link_click_handler = node_cx.link_click_handler.clone();
                 let image_link = image.link.as_ref().and_then(|link| node_cx.link(link, cx));
                 let alt = image.alt.clone().unwrap_or_default();
-                child_nodes.push(
-                    img(node_cx.image_source(image))
-                        .id(ix)
-                        .object_fit(ObjectFit::Contain)
-                        .max_w(relative(1.))
-                        .when_some(image.width, |this, width| this.w(width))
-                        .with_fallback(move || BrokenImage::new(alt.clone()).into_any_element())
-                        .when_some(image_link, |this, link| {
-                            linked_image(this, link.url, link_click_handler.clone())
-                        })
-                        .into_any_element(),
-                );
+                let element = img(node_cx.image_source(image))
+                    .id(ix)
+                    .object_fit(ObjectFit::Contain)
+                    .max_w(relative(1.))
+                    .when_some(image.width, |this, width| this.w(width))
+                    .when_some(image.height, |this, height| this.h(height))
+                    .with_fallback(move || BrokenImage::new(alt.clone()).into_any_element())
+                    .when_some(image_link, |this, link| {
+                        linked_image(this, link.url, link_click_handler.clone())
+                    })
+                    .into_any_element();
+                child_nodes.push(match image.span {
+                    Some(span) if node_cx.hit_testable => {
+                        PaintedImage::new(element, span.start..span.end).into_any_element()
+                    }
+                    _ => element,
+                });
 
                 consumed += text.len();
                 text.clear();
@@ -3276,13 +3399,17 @@ impl Paragraph {
         }
         // Images are inline content: several of them share a line, as words
         // do, even with nothing between them. The plain path stacks them.
+        // A script mark needs the flow too: a plain `Inline` is one
+        // `StyledText`, and its runs cannot change font size or baseline.
         self.children.iter().any(|child| child.custom.is_some())
             || images > 1
             || (images > 0 && has_text)
-            || self
-                .children
-                .iter()
-                .any(|child| child.marks.iter().any(|(_, mark)| mark.code))
+            || self.children.iter().any(|child| {
+                child
+                    .marks
+                    .iter()
+                    .any(|(_, mark)| mark.code || mark.script.is_some())
+            })
     }
 
     /// The items an inline flow lays out for this paragraph. The text comes
@@ -3365,6 +3492,8 @@ impl Paragraph {
                     alt: image.alt.clone().unwrap_or_default(),
                     width: image.width,
                     height: image.height,
+                    vertical_align: image.vertical_align,
+                    span: image.span.map(|span| span.start..span.end),
                 });
             }
         }
@@ -3806,6 +3935,10 @@ impl Paragraph {
                     }
                     if style.highlight.is_some() {
                         text = format!("=={}==", &text_node.text[range.clone()]);
+                    }
+                    if style.script.is_some() {
+                        text = wrap_with_mark(&text_node.text[range.clone()], style);
+                        continue;
                     }
                     if let Some(link) = &style.link {
                         text = format!("[{}]({})", &text_node.text[range.clone()], link.url);
@@ -4577,9 +4710,15 @@ impl BlockNode {
 
         match self {
             BlockNode::Root {
-                children, align, ..
+                children,
+                align,
+                indent,
+                ..
             } => div()
                 .when_some(*align, |this, align| this.text_align(align))
+                .when(*indent, |this| {
+                    this.pl(body_font_size(node_cx, window) * 1.4)
+                })
                 .children(children.into_iter().enumerate().map(move |(ix, node)| {
                     // A nested root (an HTML block container) continues the
                     // flow around it: until it shows a block of its own, it
@@ -5160,6 +5299,7 @@ mod tests {
         };
         let document = crate::text::document::ParsedDocument {
             source: source.into(),
+            footnotes: None,
             blocks: Arc::new(vec![block.clone()]),
         };
         assert!(!block.has_selection());
@@ -7028,6 +7168,26 @@ mod tests {
         }
     }
 
+    /// Superscript and subscript change size and baseline, which a plain
+    /// `Inline` cannot paint, so a script mark takes the inline flow.
+    #[test]
+    fn a_paragraph_with_a_superscript_is_an_inline_flow() {
+        use crate::text::format::markdown;
+
+        let mut node_cx = NodeContext::default();
+        for (source, expected) in [
+            ("plain body", false),
+            ("mc<sup>2</sup>", true),
+            ("H<sub>2</sub>O", true),
+        ] {
+            let document = markdown::parse(source, &mut node_cx).unwrap();
+            let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+                panic!("expected a paragraph for {source}");
+            };
+            assert_eq!(paragraph.should_render_inline_flow(), expected, "{source}");
+        }
+    }
+
     fn image_paragraph(alt: &str, url: &str) -> Paragraph {
         let image = ImageNode {
             url: url.into(),
@@ -7127,6 +7287,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reconstruct_markdown_emits_sup_and_sub_tags() {
+        assert_eq!(
+            reconstruct_markdown("2", &[(0..1, TextMark::default().superscript())], 0..1),
+            "<sup>2</sup>"
+        );
+        assert_eq!(
+            reconstruct_markdown("2", &[(0..1, TextMark::default().subscript())], 0..1),
+            "<sub>2</sub>"
+        );
+    }
+
+    #[test]
+    fn paragraph_to_markdown_emits_superscript_link() {
+        let link = LinkMark {
+            url: "https://x.test/2".into(),
+            ..Default::default()
+        };
+        let children = vec![
+            InlineNode::new("2").marks(vec![(0..1, TextMark::default().superscript().link(link))]),
+        ];
+        let paragraph = paragraph_with_children(children);
+        assert_eq!(
+            paragraph.to_markdown().trim_end(),
+            "[<sup>2</sup>](https://x.test/2)"
+        );
+    }
+
+    #[test]
+    fn paragraph_to_markdown_emits_sup_and_sub_tags() {
+        let children = vec![
+            InlineNode::new("mc").marks(vec![(0..2, TextMark::default())]),
+            InlineNode::new("2").marks(vec![(0..1, TextMark::default().superscript())]),
+            InlineNode::new(" H").marks(vec![(0..2, TextMark::default())]),
+            InlineNode::new("2").marks(vec![(0..1, TextMark::default().subscript())]),
+            InlineNode::new("O").marks(vec![(0..1, TextMark::default())]),
+        ];
+        let paragraph = paragraph_with_children(children);
+        assert_eq!(paragraph.to_markdown(), "mc<sup>2</sup> H<sub>2</sub>O\n\n");
+    }
+
     /// Every mark round-trips, including the two Markdown has no plain syntax
     /// for.
     #[test]
@@ -7143,6 +7344,8 @@ mod tests {
         );
         // No Markdown syntax for underline, so it keeps the tag it came from.
         assert_eq!(wrap(TextMark::default().underline()), "<u>x</u>");
+        assert_eq!(wrap(TextMark::default().superscript()), "<sup>x</sup>");
+        assert_eq!(wrap(TextMark::default().subscript()), "<sub>x</sub>");
 
         // A link keeps its title, which Markdown carries after the URL.
         assert_eq!(
@@ -7170,6 +7373,7 @@ mod tests {
 
         let document = ParsedDocument {
             source: source.into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Paragraph(selected_paragraph("start")),
                 BlockNode::List {
@@ -7216,6 +7420,7 @@ mod tests {
 
         let document = ParsedDocument {
             source: source.into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Paragraph(selected_paragraph("before")),
                 BlockNode::Paragraph(image),
@@ -7237,6 +7442,7 @@ mod tests {
         // it, is not enclosed and is dropped.
         let document = ParsedDocument {
             source: String::new().into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Paragraph(selected_paragraph("before")),
                 BlockNode::Paragraph(image_paragraph("alt", "u")),
@@ -7307,6 +7513,7 @@ mod tests {
         // copied Markdown re-renders with the same structure.
         let document = ParsedDocument {
             source: String::new().into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Heading {
                     level: 1,

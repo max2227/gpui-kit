@@ -14,11 +14,11 @@ use gpui::{
     Role, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div,
     percentage, prelude::FluentBuilder,
 };
-use gpui_base::LogicalStyledExt as _;
-use gpui_base::TestSupportExt as _;
+use gpui_base::{A11yDisabledExt as _, LogicalStyledExt as _, TestSupportExt as _};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 type ItemClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -223,13 +223,9 @@ impl SidebarItem for SidebarMenu {
             .into_iter()
             .enumerate()
             .map(|(ix, item)| {
-                item.collapsed(self.collapsed).prepare(
-                    format!("{id}-{ix}").into(),
-                    None,
-                    &mut rows,
-                    window,
-                    cx,
-                )
+                let row_id = item.row_id(&id, ix);
+                item.collapsed(self.collapsed)
+                    .prepare(row_id, None, &mut rows, window, cx)
             })
             .collect();
         let remembered = focus.read(cx).item.as_ref();
@@ -284,6 +280,7 @@ impl Styled for SidebarMenu {
 /// Menu item for the [`SidebarMenu`]
 #[derive(Clone)]
 pub struct SidebarMenuItem {
+    id: Option<ElementId>,
     icon: Option<Icon>,
     label: SharedString,
     accessibility_label: Option<SharedString>,
@@ -292,6 +289,7 @@ pub struct SidebarMenuItem {
     handler: ItemClick,
     active: bool,
     default_open: bool,
+    open_request: bool,
     click_to_open: bool,
     collapsed: bool,
     click_to_toggle: bool,
@@ -305,6 +303,7 @@ impl SidebarMenuItem {
     /// Create a new [`SidebarMenuItem`] with a label.
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
+            id: None,
             icon: None,
             label: label.into(),
             accessibility_label: None,
@@ -314,6 +313,7 @@ impl SidebarMenuItem {
             active: false,
             collapsed: false,
             default_open: false,
+            open_request: false,
             click_to_open: false,
             click_to_toggle: false,
             children: Vec::new(),
@@ -321,6 +321,17 @@ impl SidebarMenuItem {
             disabled: false,
             context_menu: None,
         }
+    }
+
+    /// Set a stable identity for the item. Without one an item is identified
+    /// by its position, so the keyboard focus and an open submenu stay at that
+    /// position when items are inserted or reordered before it.
+    ///
+    /// The id must be unique within its menu: two items with the same id share
+    /// the keyboard focus and a submenu's open state.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Set the icon for the menu item
@@ -369,6 +380,13 @@ impl SidebarMenuItem {
     /// This only used on initial render, the internal state will be used afterwards.
     pub fn default_open(mut self, open: bool) -> Self {
         self.default_open = open;
+        self
+    }
+
+    /// Open the submenu on this render, as clicking the item would. Later
+    /// renders keep whatever the user makes of it.
+    pub(crate) fn request_open(mut self, request: bool) -> Self {
+        self.open_request = request;
         self
     }
 
@@ -471,6 +489,16 @@ struct PreparedItem {
 }
 
 impl SidebarMenuItem {
+    /// The item's row id under its menu or parent item: its own id when it has
+    /// one, else its position. The item's id is kept as it is, so an integer
+    /// id and a string id that read the same are two rows.
+    fn row_id(&self, parent: &ElementId, ix: usize) -> ElementId {
+        match &self.id {
+            Some(id) => ElementId::NamedChild(Arc::new(id.clone()), parent.to_string().into()),
+            None => format!("{parent}-{ix}").into(),
+        }
+    }
+
     fn prepare(
         mut self,
         id: ElementId,
@@ -480,9 +508,14 @@ impl SidebarMenuItem {
         cx: &mut App,
     ) -> PreparedItem {
         let default_open = self.default_open;
-        let open_state = self
-            .is_submenu()
-            .then(|| window.use_keyed_state(id.clone(), cx, |_, _| default_open));
+        let open_state = self.is_submenu().then(|| {
+            let state = window.use_keyed_state(id.clone(), cx, |_, _| default_open);
+            if self.open_request {
+                // Read below in this same render, so nothing to notify.
+                state.update(cx, |open, _| *open = true);
+            }
+            state
+        });
         let expanded = !self.collapsed && open_state.as_ref().is_some_and(|state| *state.read(cx));
         let row = Rc::new(MenuRow {
             id,
@@ -504,13 +537,8 @@ impl SidebarMenuItem {
                 .into_iter()
                 .enumerate()
                 .map(|(ix, item)| {
-                    item.prepare(
-                        format!("{}-{ix}", row.id).into(),
-                        Some(index),
-                        rows,
-                        window,
-                        cx,
-                    )
+                    let row_id = item.row_id(&row.id, ix);
+                    item.prepare(row_id, Some(index), rows, window, cx)
                 })
                 .collect()
         } else {
@@ -617,10 +645,11 @@ impl PreparedItem {
                                     .justify_between()
                                     .overflow_x_hidden()
                                     .child(
-                                        h_flex()
-                                            .flex_row_dir(cx)
+                                        div()
                                             .flex_1()
-                                            .overflow_x_hidden()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_start(cx)
                                             .refine_style(&item.label_style)
                                             .child(item.label.clone()),
                                     )
@@ -704,7 +733,7 @@ impl PreparedItem {
                             })
                             .into_any_element()
                         } else {
-                            this.into_any_element()
+                            this.a11y_disabled(is_disabled).into_any_element()
                         }
                     }),
             )
@@ -760,6 +789,35 @@ mod tests {
     }
 
     #[test]
+    fn stores_an_explicit_item_id() {
+        assert_eq!(SidebarMenuItem::new("Inbox").id, None);
+        assert_eq!(
+            SidebarMenuItem::new("Inbox").id("inbox").id,
+            Some(ElementId::from("inbox"))
+        );
+    }
+
+    #[test]
+    fn an_integer_id_and_a_string_id_are_two_rows() {
+        let menu = ElementId::from("menu");
+        let row = |item: SidebarMenuItem| item.row_id(&menu, 0);
+
+        assert_ne!(
+            row(SidebarMenuItem::new("Five").id(5usize)),
+            row(SidebarMenuItem::new("Five").id("5"))
+        );
+        assert_ne!(
+            row(SidebarMenuItem::new("Inbox").id("inbox")),
+            row(SidebarMenuItem::new("Inbox")),
+            "an id is no position"
+        );
+        assert_eq!(
+            row(SidebarMenuItem::new("Inbox").id("inbox")),
+            row(SidebarMenuItem::new("Inbox, renamed").id("inbox"))
+        );
+    }
+
+    #[test]
     fn submenu_caret_is_named_after_the_item() {
         let item =
             SidebarMenuItem::new("Projects").children(vec![SidebarMenuItem::new("Overview")]);
@@ -787,6 +845,41 @@ mod tests {
         cx.update(crate::init);
         let (_, cx) = cx.add_window_view(|_, _| MenuHarness);
         cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn a_disabled_item_marks_its_tree_item_node_disabled(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render};
+        use gpui_base::test_support::find_all;
+
+        struct MenuHarness;
+
+        impl Render for MenuHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                SidebarMenu::new()
+                    .child(SidebarMenuItem::new("Inbox"))
+                    .child(SidebarMenuItem::new("Archive").disable(true))
+                    .render("menu", window, cx)
+            }
+        }
+
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, _| MenuHarness);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, _| {
+            let items = find_all(window, &[], &"sidebar-item".into());
+            let disabled = |label: &str| {
+                items
+                    .iter()
+                    .find(|item| item.label() == Some(label))
+                    .unwrap_or_else(|| panic!("missing item {label}"))
+                    .disabled()
+            };
+            assert_eq!(disabled("Inbox"), None);
+            assert_eq!(disabled("Archive"), Some(true));
+        });
     }
 
     #[cfg(feature = "test-support")]

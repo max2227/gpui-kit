@@ -1221,13 +1221,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let state = self.state.clone();
             let hitbox = hitbox.id;
             move |event: &gpui::ScrollEvent, phase, window, cx| {
-                if phase.capture()
-                    && hitbox.should_handle_scroll(window)
-                    && state
-                        .read(cx)
-                        .takes_scroll(event.delta.pixel_delta(window.line_height()))
-                {
-                    crate::scroll_bounce::claim_scroll(hitbox, cx);
+                if !phase.capture() || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let line_height = state
+                    .read(cx)
+                    .last_layout
+                    .as_ref()
+                    .map_or(window.line_height(), |layout| layout.line_height);
+                let delta = event.delta.pixel_delta(line_height);
+                let now = cx.background_executor().now();
+                let claimed_around = crate::scroll_bounce::claimed_around(hitbox, window, cx);
+                let takes = state.update(cx, |state, cx| {
+                    state.begin_scroll(event);
+                    let takes = state.takes_scroll(event, delta, claimed_around, now, cx);
+                    state.wheel_taken = Some(takes);
+                    takes
+                });
+                if takes {
+                    crate::scroll_bounce::claim_scroll(hitbox, None, cx);
                 }
             }
         });
@@ -3047,6 +3059,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                 x,
                                 width,
                                 text: Some(shaped),
+                                caret_before: false,
                             });
                             x += width;
                         }
@@ -3056,6 +3069,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             x,
                             width,
                             text: None,
+                            caret_before: false,
                         });
                         x += width;
                         offset = local.end;
@@ -3074,6 +3088,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             x,
                             width,
                             text: Some(shaped),
+                            caret_before: false,
                         });
                     }
                     lines.push(InputLine::inline(text[range].to_owned().into(), fragments));
@@ -3301,7 +3316,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return vec![line_layout];
         }
 
-        use crate::input::display_map::InputLine;
+        use crate::input::display_map::{InlineFragment, InputLine};
 
         let mut lines = Vec::with_capacity(last_layout.visible_buffer_lines.len());
         // run_offset tracks position in the runs vec coordinate space (only visible line bytes).
@@ -3309,6 +3324,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         // only cover visible (non-folded) lines.
         let mut run_offset = 0;
         let run_index = RunIndex::new(runs);
+        let inlays = M::inlay_hints(state);
+        let inlay_style = window.text_style();
+        let inlay_color = if state.disabled {
+            state.editor_style.muted_foreground.opacity(0.5)
+        } else {
+            state.editor_style.muted_foreground
+        };
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
@@ -3328,15 +3350,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .display_map
                 .buffer_line_to_display_row_range(buffer_line)
                 .map(|rows| rows.start);
-
-            for (row, range) in line_item.wrapped_lines.iter().enumerate() {
-                let near_viewport = row == 0
-                    || first_display_row
-                        .is_none_or(|first| shaped_display_rows.contains(&(first + row)));
-                if !near_viewport {
-                    wrapped_lines.push(InputLine::unshaped(range.len()));
-                    continue;
-                }
+            let mut shape = |range: &Range<usize>, window: &mut Window| {
                 let line_runs = run_index.runs_for_range(run_offset, range);
                 let line_runs = if bg_segments.is_empty() {
                     line_runs
@@ -3357,7 +3371,76 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 expand_tabs(&mut shaped_line, tab_stop);
 
                 line_has_background |= has_background(&line_runs);
-                wrapped_lines.push(InputLine::from(shaped_line));
+                shaped_line
+            };
+            let line_start = display_text.line_start_offset(buffer_line);
+
+            for (row, range) in line_item.wrapped_lines.iter().enumerate() {
+                let near_viewport = row == 0
+                    || first_display_row
+                        .is_none_or(|first| shaped_display_rows.contains(&(first + row)));
+                if !near_viewport {
+                    wrapped_lines.push(InputLine::unshaped(range.len()));
+                    continue;
+                }
+
+                // An inlay at a soft wrap boundary starts the next row.
+                let is_last = row + 1 == line_item.wrapped_lines.len();
+                let row_end = line_start + range.end + usize::from(is_last);
+                let from = inlays.partition_point(|inlay| inlay.offset < line_start + range.start);
+                let to = inlays.partition_point(|inlay| inlay.offset < row_end);
+                if from == to {
+                    wrapped_lines.push(InputLine::from(shape(range, window)));
+                    continue;
+                }
+
+                let mut fragments = Vec::with_capacity((to - from) * 2 + 1);
+                let mut x = px(0.);
+                let mut start = range.start;
+                // The row's text is cut at each inlay, up to the end of the row.
+                let stops = inlays[from..to]
+                    .iter()
+                    .map(|inlay| (inlay.offset - line_start, Some(inlay)))
+                    .chain([(range.end, None)]);
+                for (at, inlay) in stops {
+                    if start < at {
+                        let text = shape(&(start..at), window);
+                        let width = text.width;
+                        fragments.push(InlineFragment {
+                            range: start - range.start..at - range.start,
+                            x,
+                            width,
+                            text: Some(text),
+                            caret_before: false,
+                        });
+                        x += width;
+                        start = at;
+                    }
+                    let Some(inlay) = inlay else {
+                        continue;
+                    };
+                    let run = TextRun {
+                        color: inlay_color,
+                        ..inlay_style.to_run(inlay.label.len())
+                    };
+                    let label = window.text_system().shape_line(
+                        inlay.label.clone(),
+                        font_size,
+                        &[run],
+                        None,
+                    );
+                    let width = label.width;
+                    fragments.push(InlineFragment {
+                        range: at - range.start..at - range.start,
+                        x,
+                        width,
+                        text: Some(label),
+                        caret_before: inlay.caret_before,
+                    });
+                    x += width;
+                }
+                let row_text: SharedString = line_text[range.clone()].to_string().into();
+                wrapped_lines.push(InputLine::inline(row_text, fragments));
             }
 
             // Use the first visual line's indentation width for continuation lines.
@@ -3367,7 +3450,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .nth(line_item.indent as usize)
                     .map(|(ix, _)| ix)
                     .unwrap_or(line_text.len());
-                wrapped_lines[0].x_for_index(indent_byte_len)
+                // The indent ends after its last character, before any hint at the next one.
+                let last_char = line_text[..indent_byte_len]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(ix, _)| ix);
+                wrapped_lines[0]
+                    .x_range_for_chars(last_char..indent_byte_len)
+                    .1
             } else {
                 px(0.)
             };
@@ -3832,6 +3922,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             state.display_map.set_tab_size(tab_size, cx);
             state.sync_font_spans(cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
+            M::sync_inlay_hint_widths(state, window, cx);
             if cx.reduce_motion() {
                 state.overscroll.reset();
             } else if state.overscroll.step(cx.background_executor().now()) {
@@ -7106,6 +7197,159 @@ mod tests {
         assert_eq!(outer.offset().y, px(0.), "the area around it does not");
         swipe(&mut cx, 40.);
         assert_eq!(outer.offset().y, px(-40.), "outside the textarea it does");
+    }
+
+    /// A textarea 100 px down a taller plain scroll area.
+    struct PlainNestedTextarea(Entity<crate::input::TextareaState>, gpui::ScrollHandle);
+
+    impl Render for PlainNestedTextarea {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("outer-viewport")
+                .w(px(240.))
+                .h(px(300.))
+                .overflow_y_scroll()
+                .track_scroll(&self.1)
+                .child(div().h(px(100.)))
+                .child(div().h(px(120.)).child(self.0.clone()))
+                .child(div().h(px(600.)))
+        }
+    }
+
+    fn nested_textarea<R: Render>(
+        cx: &mut TestAppContext,
+        bounce: bool,
+        root: impl FnOnce(Entity<crate::input::TextareaState>, gpui::ScrollHandle) -> R,
+    ) -> (
+        Entity<crate::input::TextareaState>,
+        gpui::ScrollHandle,
+        VisualTestContext,
+    ) {
+        cx.update(crate::init);
+        let text = (1..=40)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let outer = gpui::ScrollHandle::new();
+        let mut textarea = None;
+        let window = cx.open_window(size(px(240.), px(400.)), |window, cx| {
+            let state = cx.new(|cx| {
+                crate::input::TextareaState::new(window, cx)
+                    .scroll_bounce(bounce)
+                    .default_value(text)
+            });
+            textarea = Some(state.clone());
+            root(state, outer.clone())
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (textarea.unwrap(), outer, cx)
+    }
+
+    fn swipe_at_textarea(cx: &mut VisualTestContext, dy: f32, touch_phase: gpui::TouchPhase) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: point(px(100.), px(160.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            touch_phase,
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn a_textarea_at_its_end_lets_the_wheel_scroll_the_area_around_it(cx: &mut TestAppContext) {
+        let (textarea, outer, mut cx) = nested_textarea(cx, false, PlainNestedTextarea);
+        swipe_at_textarea(&mut cx, -40., gpui::TouchPhase::Moved);
+        let scrolled = cx.update(|_, cx| textarea.read(cx).scroll_handle.offset().y);
+        assert!(scrolled < px(0.), "the textarea scrolls first");
+        assert_eq!(outer.offset().y, px(0.), "the area around it does not");
+        // Until the area around it moves, so the textarea stays under the
+        // pointer.
+        for _ in 0..40 {
+            swipe_at_textarea(&mut cx, -40., gpui::TouchPhase::Moved);
+            if outer.offset().y < px(0.) {
+                break;
+            }
+        }
+        assert!(
+            outer.offset().y < px(0.),
+            "at its end the area around it scrolls: {:?}",
+            outer.offset().y
+        );
+        let end = cx.update(|_, cx| textarea.read(cx).scroll_handle.offset().y);
+        let outer_end = outer.offset().y;
+        swipe_at_textarea(&mut cx, 40., gpui::TouchPhase::Moved);
+        let back = cx.update(|_, cx| textarea.read(cx).scroll_handle.offset().y);
+        assert!(back > end, "scrolling back moves the textarea again");
+        assert_eq!(outer.offset().y, outer_end, "and not the area around it");
+    }
+
+    #[gpui::test]
+    fn a_textarea_at_its_end_lets_the_wheel_scroll_a_bouncing_area_around_it(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let text = (1..=40)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let outer = gpui::ScrollHandle::new();
+        let window = cx.open_window(size(px(240.), px(400.)), |window, cx| {
+            let state =
+                cx.new(|cx| crate::input::TextareaState::new(window, cx).default_value(text));
+            NestedTextarea(state, outer.clone())
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        for _ in 0..40 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: point(px(100.), px(160.)),
+                delta: gpui::ScrollDelta::Lines(point(0., -3.)),
+                ..Default::default()
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        assert!(
+            outer.offset().y < px(0.),
+            "at its end the area around it scrolls: {:?}",
+            outer.offset().y
+        );
+    }
+
+    #[gpui::test]
+    fn a_bouncing_textarea_keeps_its_gesture_and_hands_on_the_next(cx: &mut TestAppContext) {
+        use gpui::TouchPhase::{Ended, Moved, Started};
+        let (textarea, outer, mut cx) = nested_textarea(cx, true, NestedTextarea);
+        swipe_at_textarea(&mut cx, -40., Started);
+        for _ in 0..40 {
+            swipe_at_textarea(&mut cx, -40., Moved);
+        }
+        let (end, stretch) = cx.update(|_, cx| {
+            let state = textarea.read(cx);
+            (state.scroll_handle.offset().y, state.overscroll.offset())
+        });
+        assert!(end < px(0.), "the textarea scrolled to its end");
+        assert!(stretch < 0., "the rest of the gesture stretched its edge");
+        assert_eq!(outer.offset().y, px(0.), "the area around it kept still");
+
+        swipe_at_textarea(&mut cx, 0., Ended);
+        for _ in 0..120 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let stretch = cx.update(|_, cx| textarea.read(cx).overscroll.offset());
+        assert_eq!(stretch, 0., "the edge sprang back");
+
+        swipe_at_textarea(&mut cx, -40., Started);
+        swipe_at_textarea(&mut cx, -40., Moved);
+        assert!(
+            outer.offset().y < px(0.),
+            "a new gesture from the end scrolls the area around it: {:?}",
+            outer.offset().y
+        );
+        let stretch = cx.update(|_, cx| textarea.read(cx).overscroll.offset());
+        assert_eq!(stretch, 0., "and does not stretch the textarea");
     }
 
     #[gpui::test]
