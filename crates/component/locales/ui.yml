@@ -1,4 +1,9 @@
 _version: 2
+File:
+  grid:
+    en: Files
+    zh-CN: 文件
+    zh-HK: 檔案
 Attachment:
   Remove:
     en: Remove
