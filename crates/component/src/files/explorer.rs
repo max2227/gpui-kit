@@ -296,7 +296,7 @@ impl RenderOnce for FileExplorer {
             .flex()
             .flex_col()
             .gap_3()
-            .child(header)
+            // .child(header)
             .child(body)
     }
 }
