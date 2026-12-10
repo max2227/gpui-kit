@@ -559,6 +559,7 @@ pub struct Tab {
     pub(super) hovered: bool,
     pub(super) max_width: Option<Pixels>,
     pub(super) on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    focus_ring_enabled: bool,
 }
 
 impl From<&'static str> for Tab {
@@ -614,6 +615,7 @@ impl Default for Tab {
             size: Size::default(),
             max_width: None,
             on_click: None,
+            focus_ring_enabled: true,
         }
     }
 }
@@ -697,6 +699,12 @@ impl Tab {
     /// Set disabled state to the tab, default false.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Disable focus ring on the tab.
+    pub fn focus_ring(mut self, enabled: bool) -> Self {
+        self.focus_ring_enabled = enabled;
         self
     }
 
@@ -960,14 +968,16 @@ impl RenderOnce for Tab {
             // Keyboard focus (the tab list roves it with the arrow keys) gets
             // the theme ring. An inset shadow draws it inside the tab, so the
             // bar neither shifts nor clips it as focus moves.
-            .focus_visible(|style| {
-                style.shadow(vec![gpui::BoxShadow {
-                    color: ring,
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(2.),
-                    inset: true,
-                }])
+            .when(self.focus_ring_enabled, |this| {
+                this.focus_visible(|style| {
+                    style.shadow(vec![gpui::BoxShadow {
+                        color: ring,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: true,
+                    }])
+                })
             })
             .relative()
             // Prefix, label and suffix read from the start edge.
