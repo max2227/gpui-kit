@@ -128,13 +128,15 @@ pub(crate) trait OverlayMode: InputModeKind + Sized {
         None
     }
 
+    /// Syncs the language-feature popovers and returns the visible elements.
     fn sync_lsp(
         _lsp: &mut LspOverlays,
         _state: &Entity<InputBaseState<Self>>,
         _snapshot: &LspSnapshot,
         _window: &mut Window,
         _cx: &mut App,
-    ) {
+    ) -> Vec<AnyElement> {
+        Vec::new()
     }
 }
 
@@ -211,7 +213,7 @@ impl OverlayMode for crate::input::EditorMode {
         snapshot: &LspSnapshot,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Vec<AnyElement> {
         let cursor = snapshot.cursor;
 
         let highlight = state.read(cx).lsp().completion_highlighter().clone();
@@ -290,6 +292,21 @@ impl OverlayMode for crate::input::EditorMode {
                 .as_deref()
                 .map(|entry| DiagnosticPopover::new(entry, state.clone(), cx));
         }
+
+        let mut floating = Vec::with_capacity(4);
+        if snapshot.completion.open {
+            floating.push(lsp.completion.clone().into_any_element());
+        }
+        if snapshot.code_action.open {
+            floating.push(lsp.code_actions.clone().into_any_element());
+        }
+        if let Some(hover) = lsp.hover.as_ref() {
+            floating.push(hover.clone().into_any_element());
+        }
+        if let Some(diagnostic) = lsp.diagnostic.as_ref() {
+            floating.push(diagnostic.clone().into_any_element());
+        }
+        floating
     }
 }
 
@@ -387,26 +404,11 @@ impl<M: OverlayMode> InputOverlayHost<M> {
             }
         }
 
-        if let (Some(lsp), Some(snapshot)) = (self.lsp.as_mut(), snapshot.as_ref()) {
-            M::sync_lsp(lsp, state, snapshot, window, cx);
-        }
-
+        let floating = match (self.lsp.as_mut(), snapshot.as_ref()) {
+            (Some(lsp), Some(snapshot)) => M::sync_lsp(lsp, state, snapshot, window, cx),
+            _ => Vec::new(),
+        };
         let search = search_open.then(|| self.search.clone().into_any_element());
-        let mut floating = Vec::with_capacity(4);
-        if let (Some(lsp), Some(snapshot)) = (self.lsp.as_ref(), snapshot.as_ref()) {
-            if snapshot.completion.open {
-                floating.push(lsp.completion.clone().into_any_element());
-            }
-            if snapshot.code_action.open {
-                floating.push(lsp.code_actions.clone().into_any_element());
-            }
-            if let Some(hover) = lsp.hover.as_ref() {
-                floating.push(hover.clone().into_any_element());
-            }
-            if let Some(diagnostic) = lsp.diagnostic.as_ref() {
-                floating.push(diagnostic.clone().into_any_element());
-            }
-        }
         InputOverlays { search, floating }
     }
 }
@@ -849,6 +851,70 @@ mod tests {
         }
         state.read_with(&cx, |state, _| {
             assert_eq!(state.search_session().query, "host");
+        });
+    }
+
+    /// A completion that replaces a closed menu must insert over its own word.
+    ///
+    /// The keystroke that closes the old menu also starts the next request, and
+    /// a fast provider answers before the overlay observes the closed frame.
+    /// The menu then keeps the first word's trigger offset, so accepting the
+    /// new item replaces from the old word and deletes the text between them.
+    #[gpui::test]
+    fn a_reopened_completion_inserts_over_the_new_trigger(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| OverlayProbe {
+            state: cx.new(|cx| crate::input::EditorState::new(window, cx).language("sql")),
+        });
+        let state = probe.read_with(cx, |probe, _| probe.state.clone());
+
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                state.set_value("foo bar", window, cx);
+                state.set_selected_range(3..3, cx);
+                state.present_completion_items(
+                    0,
+                    "foo",
+                    vec![CompletionItem {
+                        label: "first".into(),
+                        ..Default::default()
+                    }],
+                    cx,
+                );
+            });
+            assert_eq!(render_overlays(&state, window, cx).len(), 1);
+
+            // The old menu closes and the answer for the second word arrives in
+            // the same update, so the overlay never sees the closed frame.
+            state.update(cx, |state, cx| {
+                state.set_selected_range(7..7, cx);
+                state.dismiss_completion_overlay(cx);
+                state.present_completion_items(
+                    4,
+                    "bar",
+                    vec![CompletionItem {
+                        label: "second".into(),
+                        ..Default::default()
+                    }],
+                    cx,
+                );
+            });
+            assert_eq!(render_overlays(&state, window, cx).len(), 1);
+
+            state.update(cx, |state, cx| {
+                assert!(state.route_overlay_action(
+                    Box::new(super::super::Enter {
+                        secondary: false,
+                        shift: false,
+                    }),
+                    window,
+                    cx,
+                ));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(state.read(cx).value().as_ref(), "foo second");
         });
     }
 

@@ -241,13 +241,23 @@ impl Element for PopoverSurface {
             .font_family(cx.theme().font_family.clone())
             .text_sm()
             .popover_style(cx)
-            .shadow_md()
             .w(max_width)
             .max_h(max_height)
             .refine_style(&self.style)
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(move |_, _, cx| {
-                editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
+            // The popover's layer sees the press before the editor. A
+            // secondary press closes only the popover, so the editor can
+            // still follow the armed definition under it (#4491); any other
+            // press also cancels a pending hover request.
+            .on_mouse_down_out(move |event, _, cx| {
+                let follows_definition = event.modifiers.secondary(cx) && !event.modifiers.alt;
+                editor.update(cx, |editor, cx| {
+                    if follows_definition {
+                        editor.dismiss_hover_popover(cx);
+                    } else {
+                        editor.clear_hover_state(cx);
+                    }
+                });
             })
             .child(
                 div()

@@ -4407,7 +4407,7 @@ impl ShellRuntime {
         let pixels = event.delta.pixel_delta(line_height);
         let lines = match event.delta {
             gpui::ScrollDelta::Lines(lines) => Some(lines),
-            gpui::ScrollDelta::Pixels(_) => None,
+            _ => None,
         };
         let position = event.position;
         let modifiers = event.modifiers;
@@ -6430,7 +6430,7 @@ globalThis.__gpui = (() => {
   // to read it back off `this`.
   const tokenStateMethods = (handle, invoke) => Object.fromEntries([
     "content", "tokens", "replace_with_token", "replace_range_with_token",
-    "set_selected_range", "replace"
+    "set_selected_range", "selected_range", "replace"
   ].map(name => [name, (...args) => invoke(handle, name, args)]));
   // A value is plain text or a content snapshot with tokens.
   const setValue = (handle, setText, invoke) => (next) =>
