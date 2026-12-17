@@ -233,10 +233,7 @@ impl Root {
                 .map(|(_, build)| build(window, cx))
                 .collect(),
             _unfocused_tab: unfocused_tab,
-            #[cfg(not(windows))]
             _keyboard_focus: crate::reveal_tab_focus::observe_navigation(window, cx),
-            #[cfg(windows)]
-            _keyboard_focus: Subscription::none(),
         }
     }
 
